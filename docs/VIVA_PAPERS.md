@@ -194,7 +194,7 @@ These systems already do part of what the project title promises. They define th
 - **"Why not deep learning?"** Flow features are tabular. XGBoost is fast on a CPU, and TreeSHAP gives exact explanations; on CIC benchmarks deep models add little.
 - **"What are the limits?"**
   - The guarantees cover known families only.
-  - Unknown families are caught about 64% of the time.
+  - Unknown families are caught about 63% of the time.
   - Infiltration is close to invisible.
   - Adaptive miss control needs prompt labels.
   - A new network needs its own calibration.

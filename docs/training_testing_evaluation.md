@@ -1,165 +1,270 @@
-# Training, Testing, and Evaluation Workflow
+# Training, testing and evaluation
 
-## 1. Complete Workflow Architecture
+This document covers how to train the detector (demo and real data), how the data is split,
+which evaluation protocols and statistics are used, and how to reproduce the main results.
+Numbers come from `docs/RESULTS_SUMMARY.md`, `docs/real_data_findings.md` and
+`results/paper/`. Real-data paths below (`C:/nids_data/...`) are where the datasets were
+kept on the development machine; they are not in the repository.
+
+---
+
+## 1. Workflow overview
 
 ```mermaid
 flowchart TD
-    A["Raw Dataset<br/>(ml/tests/fixtures/synthetic_cicids_sample.csv)"] --> B["Data Loader & Normalizer<br/>(ids_ml.data: load_and_map)"]
-    B --> C["Chronological Sorting by Timestamp<br/>(ids_ml.split: time_based_split)"]
-    
-    C --> D1["Training Split (70%)<br/>(856 rows, earliest)"]
-    C --> D2["Validation Split (15%)<br/>(183 rows, intermediate)"]
-    C --> D3["Held-Out Test Split (15%)<br/>(185 rows, latest)"]
-    
-    subgraph TRAINING_STAGE ["STAGE 1: TRAINING PIPELINE (ids_ml.train)"]
-        D1 --> E1["Fit StandardScaler &<br/>IsolationForest (Stage 1)"]
-        D1 --> E2["Fit XGBoost Classifier<br/>(Stage 2: 300 Trees)"]
-        D1 --> E3["Fit OpenMax Weibull Centroids<br/>(Mean Activation Vectors)"]
-        
-        D2 --> E4["Calibrate Conformal Threshold<br/>q_hat on Unknown Mass (budget=0.10)"]
-        
-        E1 & E2 & E3 & E4 --> F["Saved Artifacts Directory<br/>(models/)<br/>• stage1_iforest.joblib<br/>• stage2_xgboost.joblib<br/>• openset_gate.joblib<br/>• escalation_gate.joblib"]
-    end
-    
-    subgraph TESTING_STAGE ["STAGE 2: TESTING PIPELINE (ml/scripts/evaluate_and_compare.py)"]
-        F --> G["Load Serialized Models<br/>(stage1, stage2, gate)"]
-        D3 --> H["Apply Fitted StandardScaler<br/>(Zero Leakage)"]
-        H & G --> I["Two-Stage Cascade Inference<br/>(detector.score(X_test))"]
-        I --> J["Generate Raw Predictions &<br/>SHAP Attributions"]
-    end
-    
-    subgraph EVALUATION_STAGE ["STAGE 3: EVALUATION & PROOF (results/)"]
-        J --> K1["Classification Report<br/>(Precision, Recall, F1)"]
-        J --> K2["Confusion Matrix PNG<br/>(True vs Predicted Grid)"]
-        J --> K3["Model Comparison CSV<br/>(Benchmark vs 4 Alternatives)"]
-        J --> K4["Sample Predictions CSV<br/>(SHAP Contributions)"]
-    end
+    A["Public downloads<br/>CSE-CIC-IDS2018, CIC-UNSW-NB15, LYCOS-IDS2017"] --> B["Prepare to canonical CSV<br/>build_cicids2018_subsample.py, unsw_prepare.py, lycos_prepare.py"]
+    B --> C["Audit and clean<br/>dataset_audit.py --write-dedup (or --dedup)"]
+    C --> D1["Experiments<br/>run_paper_experiments.py, run_cascade_openset.py,<br/>run_cascade_crc.py, eval_fused_gate.py, run_closr_protocol.py"]
+    C --> D2["Deployment training file<br/>site_train_combined.csv (353,238 flows)"]
+    D1 --> E1["results/paper/&lt;name&gt;/<br/>CSV + summary.json + manifest_*.json"]
+    D2 --> F["python -m ids_ml.train<br/>--split random --stage1-kind hybrid --gate knn<br/>--adaptive-escalation --joint-miss-budget 0.05"]
+    F --> G["Model directory<br/>stage1, stage2, knn gate, escalation gate,<br/>cascade_calibration.json"]
+    G --> H["eval_deployed_model.py<br/>results/paper/deployment/deployed_eval.json"]
+    G --> I["serve.py / Docker stack<br/>live scoring, Tier 2"]
 ```
 
 ---
 
-## 2. Where is the Training Data and Where is the Testing Data?
+## 2. Data splits
 
-To ensure strict compliance with faculty review requirements, the data separation protocol is defined explicitly:
+| Split | Where | Used for |
+|---|---|---|
+| **Chronological** 70/15/15 | `split.time_based_split`, `train.py --split time` (default) | Honest evaluation on one network's traffic. Train is earliest, test latest. |
+| **Random** 70/15/15, seed 0 | `split.random_split`, `train.py --split random` | The multi-dataset deployment model. The datasets were recorded in different years, so a time split would put whole datasets in train or test. Also the exchangeable setting where conformal guarantees apply. |
+| **Leave-one-family-out** | `run_paper_experiments.py --parts h1`, `run_cascade_openset.py`, `stage1_selection.py`, `eval_fused_gate.py` | Unknown-attack detection: one attack family is removed from training and appears only in test. |
+| **Leave-one-attack-type-out** | `run_paper_experiments.py --parts h1raw`, `eval_fused_gate.py` | One raw label (e.g. DoS-Hulk) withheld while sibling labels (DoS-GoldenEye) stay known. 9 labels with at least 200 rows on cleaned CSE-CIC-IDS2018. |
+| **CLOSR** (Wilkie et al.) | `run_closr_protocol.py` | LYCOS-IDS2017: 50/50 split, SQL injection and Heartbleed only in test as zero-days. |
+| **Time-ordered stream** 30/15/55 | `run_paper_experiments.py --parts stage1` | Stage 1 fitted on the first 30%, calibrated on the next 15%, then the rest is streamed in order (drift and label delay). |
+| **Cascade calibration** 50/15/15/20 | `run_cascade_crc.py` | Train / shaping / calibration / test, random or chronological. |
 
-- **Original Dataset Path:** [`ml/tests/fixtures/synthetic_cicids_sample.csv`](file:///c:/Users/ayush/OneDrive/Desktop/Urop%20Project/ml/tests/fixtures/synthetic_cicids_sample.csv) (1,224 rows).
-- **Partitioning Method:** Strictly **time-based chronological split** implemented in [`ids_ml.split.time_based_split`](file:///c:/Users/ayush/OneDrive/Desktop/Urop%20Project/ml/src/ids_ml/split.py#L22-L48).
-  1. The dataset is sorted by column `Timestamp` in ascending order.
-  2. **Training Data:** Indices `[0 : 856]` (First 70.0% of chronological flows).
-  3. **Validation Data:** Indices `[856 : 1039]` (Next 15.0% of chronological flows). Used exclusively for Conformal Prediction threshold calibration.
-  4. **Held-Out Test Data:** Indices `[1039 : 1224]` (Final 15.0% of chronological flows, 185 rows). **Never touched during model fitting or threshold calibration.**
-- **No Data Leakage Verification:**
-  - `StandardScaler` is fitted *only* on `train_df` and merely applied (`transform`) to `val_df` and `test_df`.
-  - The script [`ids_ml.train`](file:///c:/Users/ayush/OneDrive/Desktop/Urop%20Project/ml/src/ids_ml/train.py#L125-L134) executes an automated split-leakage check (`leakage_comparison_report`). In our training run:
-    $$\text{Time-based Macro F1} = 1.0000, \quad \text{Random Split Macro F1} = 1.0000, \quad \text{Inflation} = 0.0000$$
+Points to keep in mind:
 
----
-
-## 3. Training Program (`ids_ml.train`)
-
-### 3.1 Technical Description
-- **Entry File:** [`ml/src/ids_ml/train.py`](file:///c:/Users/ayush/OneDrive/Desktop/Urop%20Project/ml/src/ids_ml/train.py)
-- **Execution Command:**
-  ```powershell
-  $env:PYTHONPATH="ml/src"
-  python -m ids_ml.train --data ml/tests/fixtures/synthetic_cicids_sample.csv --model-dir models --stage1-contamination 0.35 --gate openset --escalation-budget 0.1
-  ```
-- **Step-by-Step Logic:**
-  1. **Data Loading (`data.load_and_map`):** Reads CSV, strips whitespace, converts microsecond columns to seconds, verifies 35 canonical features.
-  2. **Time-Based Split (`split.time_based_split`):** Splits 1,224 rows into 856 train, 183 validation, 185 test.
-  3. **Stage 1 Fit (`stage1_iforest.AnomalyPreFilter`):** Fits `StandardScaler` and `IsolationForest(n_estimators=200, contamination=0.35, random_state=0)` on `X_train`.
-  4. **Stage 2 Fit (`stage2_xgboost.AttackClassifier`):** Fits `LabelEncoder` and `XGBClassifier(n_estimators=300, max_depth=6, learning_rate=0.1)` on `X_train, y_train`.
-  5. **Gate Calibration (`openset_head.OpenMaxHead` & `conformal_gate`):**
-     - Fits Mean Activation Vectors on correctly classified `X_train`.
-     - Fits Weibull tail distributions on margin distances.
-     - Computes unknown mass scores on held-out **validation split** (`X_val`).
-     - Calibrates conformal threshold $\hat{q} = 0.1357$ for target budget $\epsilon = 0.10$.
-  6. **Artifact Persistence:** Saves artifacts to `models/`:
-     - `stage1_iforest.joblib` (2.15 MB)
-     - `stage2_xgboost.joblib` (1.73 MB)
-     - `openset_gate.joblib` (1.96 KB)
-     - `escalation_gate.joblib` (73 bytes)
-     - `gate_type.txt` ("openset")
-     - `escalation_kind.txt` ("static")
+- **Cleaning comes first.** Before cleaning, 26% of chronological CSE-CIC-IDS2018 test rows
+  (43% of test attacks) also appeared in train. After cleaning, exact duplicates are gone,
+  so no test feature vector is a copy of a training one within a dataset.
+- **Every fitted part sees training data only.** Thresholds are calibrated on the
+  validation split (or a dedicated calibration split), never on test.
+- **UNSW-NB15 has no timestamps.** Only random and leave-one-family-out protocols apply.
+- **CSE-CIC-IDS2018's chronological split mixes two effects**: drift and new families. Each
+  day is a different attack family, so the test families (Botnet, Infiltration) are new.
 
 ---
 
-## 4. Testing Program (Independent Execution)
+## 3. Training
 
-Testing must be demonstrated independently of training to prove the model's out-of-sample generalization.
+All commands are run from the repository root with `PYTHONPATH=ml/src` (PowerShell:
+`$env:PYTHONPATH="ml/src"`).
 
-- **Independent Test Script:** [`ml/scripts/evaluate_and_compare.py`](file:///c:/Users/ayush/OneDrive/Desktop/Urop%20Project/ml/scripts/evaluate_and_compare.py)
-- **Execution Command:**
-  ```powershell
-  $env:PYTHONPATH="ml/src"
-  python ml/scripts/evaluate_and_compare.py
-  ```
-- **How Testing Operates Independently:**
-  1. Loads pre-trained model artifacts directly from `models/` (does not re-fit anything).
-  2. Loads held-out test split (185 flows) from the chronological tail.
-  3. Evaluates Stage 1 pre-filter: unflagged flows return `BENIGN` immediately.
-  4. Evaluates Stage 2 and OpenMax Gate on flagged flows.
-  5. Verifies predictions against true test labels.
-  6. Generates full evaluation artifacts in `results/`.
+### 3.1 Demo model (synthetic fixture)
 
----
+The Docker image trains this at build time (`ml/Dockerfile`):
 
-## 5. Evaluation Metrics & Deep Meaning for Intrusion Detection
-
-In network security, standard classification accuracy is deeply misleading because benign flows dominate the distribution. Below is the rigorous evaluation of all relevant metrics:
-
-### 5.1 Metrics Evaluation Table
-
-| Metric | Simple Definition | Formula | Why It Matters in NIDS | Measured Value (Test Set) | Operational Interpretation |
-|---|---|---|---|---|---|
-| **Accuracy** | Percentage of all flows correctly labeled | $\frac{TP + TN}{TP + TN + FP + FN}$ | High-level sanity check, but misleading if attack prevalence is <1%. | **98.38%** (182 / 185) | High overall classification reliability. |
-| **Precision (Macro)** | When the model predicts an attack, how often is it right? | $\frac{TP}{TP + FP}$ | Prevents **alert fatigue** in SOC analysts by eliminating false alarms. | **0.9964** (99.64%) | When an attack is flagged, it is almost certainly real. |
-| **Recall (Macro)** | Of all actual attacks, how many did we catch? | $\frac{TP}{TP + FN}$ | Critical metric: missed attacks (**false negatives**) cause data breaches. | **0.9135** (91.35%) | Catches >91% across all categories; minor drop on rare zero-days. |
-| **F1-Score (Macro)** | Harmonic mean of precision and recall | $2 \cdot \frac{P \cdot R}{P + R}$ | Balanced metric treating rare attacks with equal weight to large floods. | **0.9426** (94.26%) | Exceptional performance across diverse attack classes. |
-| **Weighted F1** | F1 weighted by class sample count | $\sum_c w_c \cdot F1_c$ | Reflects performance on typical traffic distribution. | **0.9827** (98.27%) | High real-world operational effectiveness. |
-| **Single Latency** | Time to score one single flow | Median $\Delta t$ over 200 trials | Must keep pace with live packet streams without queuing delay. | **16.352 ms** | Real-time feasible for flow-level analysis. |
-| **Throughput** | Number of flows processed per second | $1000 / \text{Latency}_{ms}$ | Measures capacity under high packet arrival rates. | **61.2 flows/s** | Adequate for flow records; batching achieves >7,000/s. |
-| **Model Size** | Serialized footprint on disk | File size of `.joblib` | Determines RAM requirements for container deployment. | **3,790.9 KB** (~3.7 MB) | Lightweight; runs easily in low-resource edge gateways. |
-
----
-
-## 6. Official Test Classification Report & Confusion Matrix
-
-### 6.1 Classification Report (Saved in `results/classification_report.txt`)
 ```
-===========================================================================
-REAL-TIME INTRUSION DETECTION SYSTEM: TEST EVALUATION REPORT
-===========================================================================
-Evaluation Dataset : synthetic_cicids_sample.csv
-Test Split Size    : 185 samples (Time-based chronological holdout)
-Model Architecture : Two-Stage Cascade (Isolation Forest -> XGBoost + OpenMax)
----------------------------------------------------------------------------
-Category         Precision  Recall     F1-Score   Support 
----------------------------------------------------------------------------
-BENIGN           0.9748     1.0000     0.9872     116     
-Botnet           1.0000     1.0000     1.0000     4       
-Brute Force      1.0000     1.0000     1.0000     6       
-DoS/DDoS         1.0000     1.0000     1.0000     36      
-Heartbleed       0.0000     0.0000     0.0000     0       
-Infiltration     1.0000     0.5000     0.6667     2       
-PortScan         1.0000     0.8947     0.9444     19      
-Web Attack       1.0000     1.0000     1.0000     2       
----------------------------------------------------------------------------
-Accuracy                               0.9838     185     
-Macro Avg        0.9964     0.9135     0.9426     185     
-Weighted Avg     0.9842     0.9838     0.9827     185     
-===========================================================================
+python -m ids_ml.train --data ml/tests/fixtures/synthetic_cicids_sample.csv --model-dir models \
+  --split random --stage1-kind hybrid --skip-leakage-check --skip-robustness-probe \
+  --gate knn --adaptive-escalation --escalation-budget 0.1 --joint-miss-budget 0.05
 ```
 
-### 6.2 Confusion Matrix Interpretation
-The confusion matrix image is generated and saved at [`results/confusion_matrix.png`](file:///c:/Users/ayush/OneDrive/Desktop/Urop%20Project/results/confusion_matrix.png):
-- **Diagonal Elements (True Positives & True Negatives):**
-  - `BENIGN`: 116 / 116 correctly identified (0 false positives on benign traffic).
-  - `DoS/DDoS`: 36 / 36 correctly identified (100% recall on flood attacks).
-  - `Brute Force`: 6 / 6 correctly identified.
-  - `Botnet`: 4 / 4 correctly identified.
-  - `Web Attack`: 2 / 2 correctly identified.
-- **Off-Diagonal Elements (Misclassifications):**
-  - `PortScan`: 17 classified as PortScan, 2 misclassified as `BENIGN` because Stage 1 pre-filter did not flag stealth single-packet scans with threshold=0.35.
-  - `Infiltration`: 1 classified correctly, 1 misclassified as `BENIGN` due to extreme low packet volume mimicking standard user browsing.
-- **Key Takeaway for Professor:** "This confirms the fundamental trade-off of a two-stage cascade: Stage 1 delivers immense speed and 100% precision, but the cascade's attack recall on stealthy, low-volume attacks is bounded by Stage 1's sensitivity."
+The fixture is 1,224 synthetic rows. The demo model exists so the pipeline runs end to end.
+Its metrics are not results and are not reported anywhere.
+
+### 3.2 Deployment model (real data)
+
+```
+docker compose -f docker-compose.yml -f docker-compose.realdata.yml up -d --build
+```
+
+On first start, `ml/docker-entrypoint.sh` trains on `site_train_combined.csv` (mounted from
+`NIDS_DATA_DIR`) with:
+
+```
+python -m ids_ml.train --data /data/site_train_combined.csv --model-dir /app/site_models \
+  --split random --stage1-kind hybrid --joint-miss-budget 0.05 \
+  --gate knn --adaptive-escalation --escalation-budget 0.1 \
+  --skip-leakage-check --skip-robustness-probe
+```
+
+Training took 16 minutes in the container. The model is cached in a volume; `ML_RETRAIN=1`
+forces a retrain. `ML_GATE`, `ML_MISS_BUDGET` and `ML_ESCALATION_BUDGET` override the gate
+and budgets.
+
+### 3.3 `train.py` options that matter
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--data` | required | One or more CSVs: raw CICIDS or canonical form |
+| `--split {time,random}` | `time` | Chronological or seeded random 70/15/15 split |
+| `--train-frac`, `--val-frac` | 0.7, 0.15 | Split sizes |
+| `--stage1-kind {iforest,hybrid}` | `iforest` | Use `hybrid` for real traffic. The default is kept for backward compatibility. |
+| `--stage1-fusion {max,weighted}` | `max` | How the hybrid combines its two scores |
+| `--stage1-supervised-weight` | 0.5 | Weighted fusion only: 1.0 supervised only, 0.0 density only |
+| `--stage1-miss-budget` | none | Calibrate Stage 1 alone on validation attacks |
+| `--gate {none,softmax,openset,knn,fused}` | `none` | Escalation gate. `knn` is the deployed choice. |
+| `--escalation-budget` | 0.1 | Target share of known traffic escalated |
+| `--adaptive-escalation` | off | ACI threshold instead of a static conformal one (needs a gate) |
+| `--adaptive-gamma`, `--adaptive-window-size` | 0.01, 200 | ACI step size and window |
+| `--joint-miss-budget` | none | Joint end-to-end calibration of both stages (needs a gate; overrides `--stage1-miss-budget`) |
+| `--skip-leakage-check`, `--skip-robustness-probe` | off | Skip the two diagnostic reports |
+
+What `train.py` does, in order:
+
+1. Loads the data (`data.load_and_map` for raw CSVs; canonical CSVs as they are) and splits it.
+2. Fits Stage 1 on train (the hybrid holds out 20% of benign training flows as its
+   percentile reference) and Stage 2 on train.
+3. Logs a Stage 2 standalone report and an end-to-end cascade report on the test split.
+4. Unless skipped: a leakage check (time-split vs random-split macro-F1; a large gap means
+   leakage, not quality) and a low-and-slow probe (attack test flows slowed 8x).
+5. Fits the gate on train and calibrates the escalation threshold on the validation flows
+   Stage 1 flags (what a deployed gate sees).
+6. With `--joint-miss-budget`: splits validation into shaping and calibration halves, runs
+   the cost-aware joint calibration (`cascade_crc.py`), and writes the Stage 1 threshold and
+   the BENIGN-silence threshold to `cascade_calibration.json`.
+
+Files written: `stage1_iforest.joblib` (the Stage 1 model, whatever its kind),
+`stage2_xgboost.joblib`, `knn_gate.joblib` (or the chosen gate), `escalation_gate.joblib`,
+`escalation_kind.txt`, `gate_type.txt`, `cascade_calibration.json`.
+
+---
+
+## 4. Testing the deployed model
+
+`eval_deployed_model.py` rebuilds the same split `train.py` used and scores the test part
+through `serve.py`'s loading path, with the saved thresholds:
+
+```
+python ml/scripts/eval_deployed_model.py --data /data/site_train_combined.csv \
+  --model-dir /app/site_models --split random --out /data/deployed_eval.json
+```
+
+Result (`results/paper/deployment/deployed_eval.json`, 52,987 test flows, 25,922 attacks;
+known families only):
+
+| Measure | Result |
+|---|---|
+| Attacks raising an alert | 95.0% (miss 4.98%, the 5% budget) |
+| Benign flows raising an alert | 4.3% |
+| Benign flows escalated to an analyst | 2.4% |
+| Families detected at >= 99% | 12 of 15 |
+| Web Attack / PortScan | 94.5% / 93.5% (n = 164 / 31) |
+| Infiltration | 33.8% |
+| Miss rate by dataset | UNSW-NB15 0.5%, LYCOS-IDS2017 0.1%, CSE-CIC-IDS2018 9.9% |
+
+An "alert" is any known-attack or escalated decision. These are known families. Unknown
+families are measured with the leave-one-family-out protocols (section 2).
+
+---
+
+## 5. Metrics
+
+Plain accuracy is not used: benign traffic dominates, and the questions that matter are
+about misses and analyst cost.
+
+| Metric | Definition | Used for |
+|---|---|---|
+| AUROC, benign vs attack | Ranking quality of a score, threshold-free | Stage 1 candidates |
+| AUROC, known vs unknown | Same, for a gate's novelty score | Gate comparison |
+| Recall at a matched false-escalation rate | Share of unknown flows escalated when every gate escalates 10% of known test flows | Gate comparison at equal analyst cost |
+| Miss rate | Share of attacks passed without an alert | Stage 1 and end-to-end budgets |
+| Benign flagged / benign alert rate | Share of benign flows Stage 1 flags / that raise any alert | Compute cost / analyst cost |
+| Budget error | Absolute gap between realised and target escalation rate | Static vs adaptive thresholds |
+| FPR at 95% TPR | Benign false-positive rate when 95% of attacks are caught | CLOSR comparison |
+| Seeds over budget | Number of seeds whose miss rate exceeds the budget | Conformal guarantees, which hold in expectation, not per run |
+| Per-family detection | Share of each family's flows raising an alert | Deployed model |
+
+---
+
+## 6. Statistics
+
+### 6.1 Clustered Wilcoxon for gate comparisons
+
+`evaluation.paired_gate_significance`. Seeds that share one held-out attack family are not
+independent: they test the same unknown attack. So the test:
+
+1. averages each gate's metric over seeds within each held-out family (or attack type);
+2. runs a Wilcoxon signed-rank test over those per-family means;
+3. also reports a sign count (families where gate A beats gate B).
+
+The number of independent observations is the number of held-out families (5 on
+CSE-CIC-IDS2018) or attack types (9), not seeds x families. An earlier analysis treated 25
+seed-by-family runs as independent and reported OpenMax beating softmax with p = 0.00012.
+That was pseudo-replication; the clustered test gives p = 0.31-0.95 and the claim was
+withdrawn.
+
+### 6.2 Wilcoxon over seeds for threshold methods
+
+For static vs adaptive vs KS thresholds (H2) each seed is a separate random draw of the
+data, so seeds are the unit. Adaptive beat both alternatives on all 10 seeds (Wilcoxon
+p = 0.002). `evaluation.static_vs_adaptive_conformal_significance` and
+`drift_method_significance` implement these tests.
+
+### 6.3 Exact McNemar for Tier 2
+
+Tier 2 conditions (e.g. behaviour-keyed retrieval vs no retrieval) are run on the same
+alerts, so the outcomes are paired. The test uses only the discordant pairs (one condition
+right, the other wrong) with an exact binomial test (`scipy.stats.binomtest`, in
+`tier2_reasoner/scripts/run_h3_*.py`). Results on 100 real escalated alerts:
+behaviour-keyed vs class-keyed p = 1.2×10⁻¹⁰; behaviour-keyed vs no retrieval p = 1.0×10⁻⁵.
+
+### 6.4 Reproducibility records
+
+Each experiment writes a `manifest_*.json` next to its results with the git commit, input
+file hashes, seeds and the exact command.
+
+---
+
+## 7. Reproducing the main results
+
+### 7.1 Build the cleaned datasets
+
+```
+# CSE-CIC-IDS2018: subsample the 8 per-day CSVs (run from ml/), then audit and clean
+python -m scripts.build_cicids2018_subsample --input-dir <cicids2018 csv dir> --output C:/nids_data/real_cicids2018.csv
+python ml/scripts/dataset_audit.py --data C:/nids_data/real_cicids2018.csv --name cicids2018 \
+  --write-dedup C:/nids_data/real_cicids2018_dedup.csv
+
+# UNSW-NB15 (CIC-UNSW-NB15) and LYCOS-IDS2017
+python ml/scripts/unsw_prepare.py --input-dir C:/nids_data/cic_unsw --output C:/nids_data/unsw_canonical_dedup.csv --dedup
+python ml/scripts/lycos_prepare.py --input-dir <lycos labelled csv dir> --output C:/nids_data/lycos2017_canonical_dedup.csv --dedup
+```
+
+### 7.2 Experiments
+
+| Result | Command (data = cleaned CSV) | Output |
+|---|---|---|
+| Data audit | `dataset_audit.py --data ... --name cicids2018` | `results/paper/cicids2018/audit_summary.json` |
+| Stage 1 selection (hybrid vs Isolation Forest) | `stage1_selection.py --data ... --name cicids2018_dedup` | `cicids2018_dedup/stage1_selection.csv` |
+| Stage 1 recall control per filter | `stage1_hybrid_eval.py --data ... --name cicids2018_dedup` | `cicids2018_dedup/stage1_hybrid_eval.csv` |
+| CLOSR zero-day protocol | `run_closr_protocol.py --data C:/nids_data/lycos2017_canonical_dedup.csv --name lycos2017 --seeds 3` | `lycos2017/closr_protocol.csv` |
+| Gates, Stage 2 only (h1), thresholds under drift (h2), Stage 1 stream, Monte Carlo | `run_paper_experiments.py --data ... --name cicids2018_dedup --stage1-kind hybrid` | `cicids2018_dedup/{h1,h2,stage1,mc}.csv`, `summary.json` |
+| Gates on attack-type variants | `run_paper_experiments.py --data ... --name cicids2018_dedup_h1raw --parts h1raw` | `cicids2018_dedup_h1raw/h1raw.csv` |
+| Gates end to end through the cascade | `run_cascade_openset.py --data ... --name cicids2018_dedup` | `cicids2018_dedup/cascade_openset.csv` |
+| Fused gate decision | `eval_fused_gate.py --data ...` | `fused_gate/{family,type}.csv`, `summary.json` |
+| Stage 1 under delayed labels (union) | `run_paper_experiments.py --data ... --name cicids2018_dedup_delay --parts stage1 --stage1-kind hybrid --stage1-delays 0,1000,10000,100000 --stage1-seeds 5` | `cicids2018_dedup_delay/stage1.csv` |
+| Joint vs separate cascade calibration | `run_cascade_crc.py --data cse=... unsw=... lycos=...` | `cascade_crc/cascade_crc_summary.csv` |
+| Deployed model | section 3.2, then `eval_deployed_model.py` (section 4) | `deployment/deployed_eval.json` |
+| Edge proxy | `edge_benchmark.py fit ...` then `edge_benchmark.py bench ...` in a container started with `--cpus=1 --memory=1g` | `edge/edge_benchmark_1cpu_1gb.json` |
+
+`run_paper_experiments.py` skips a part whose CSV already exists unless `--force` is
+given. Full datasets do not fit in 8 GB of RAM, which is why the data
+is subsampled and LYCOS-IDS2017 is sampled to 300,000 flows where needed.
+
+### 7.3 Unit tests
+
+```
+cd ml
+PYTHONPATH=src python -m pytest
+```
+
+The ml suite has 186 tests. They run on the synthetic fixture and small generated data, so
+they check that the code works, not how well it detects.
+
+---
+
+## 8. What not to report
+
+| Earlier claim | Status |
+|---|---|
+| OpenMax beats softmax (0.166 vs 0.094 recall) | Does not reproduce; the significance came from pseudo-replication (section 6.1) |
+| Static escalation threshold collapses to about 0.05% | Current code gives about 0.45% on the uncleaned data; on cleaned data it over-escalates instead |
+| Isolation Forest is a useful pre-filter | AUROC 0.51 on real data; replaced by the hybrid |
+| Accuracy, F1, latency or model size measured on the synthetic fixture | Demo output only (`results/classification_report.txt`, `results/model_comparison.csv`, `results/metrics.json`) |

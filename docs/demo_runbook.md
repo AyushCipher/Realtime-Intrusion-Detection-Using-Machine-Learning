@@ -1,165 +1,152 @@
-# Live Faculty Demonstration Runbook (5–10 Minutes)
+# Demo runbook
 
-This step-by-step runbook guides you through a flawless, confident live demonstration in front of your professor. It includes exact PowerShell terminal commands, execution runtimes, expected outputs, and a fallback plan.
+How to run the system for a live demonstration, and how to check it works.
+There are three ways to run it:
 
----
+1. **Default demo stack.** No data or keys needed.
+2. **Real-data mode.** The model trained on real traffic, with a local LLM.
+3. **Live-capture override.** Real packets sniffed on an interface instead of a pcap replay.
 
-## 1. Demonstration Overview & Timeline
-
-| Step | Time | What You Do | Screen / Terminal |
-|---|---|---|---|
-| **Step 1** | 0:00 – 1:00 | Architecture & Repo Tour | Show VS Code explorer + [`docs/architecture.md`](file:///c:/Users/ayush/OneDrive/Desktop/Urop%20Project/docs/architecture.md) |
-| **Step 2** | 1:00 – 2:00 | Dataset & Target Labels | Open [`ml/tests/fixtures/synthetic_cicids_sample.csv`](file:///c:/Users/ayush/OneDrive/Desktop/Urop%20Project/ml/tests/fixtures/synthetic_cicids_sample.csv) & run label check |
-| **Step 3** | 2:00 – 3:30 | Show Training & Artifacts | Inspect [`ml/src/ids_ml/train.py`](file:///c:/Users/ayush/OneDrive/Desktop/Urop%20Project/ml/src/ids_ml/train.py) & list [`models/`](file:///c:/Users/ayush/OneDrive/Desktop/Urop%20Project/models/) |
-| **Step 4** | 3:30 – 5:30 | Run Independent Testing | Execute `evaluate_and_compare.py` live in terminal (~10s) |
-| **Step 5** | 5:30 – 7:00 | Show Real Results & Matrix | Display [`results/classification_report.txt`](file:///c:/Users/ayush/OneDrive/Desktop/Urop%20Project/results/classification_report.txt) & open [`results/confusion_matrix.png`](file:///c:/Users/ayush/OneDrive/Desktop/Urop%20Project/results/confusion_matrix.png) |
-| **Step 6** | 7:00 – 8:30 | Model Comparison Defense | Display [`results/model_comparison.csv`](file:///c:/Users/ayush/OneDrive/Desktop/Urop%20Project/results/model_comparison.csv) and defend model choice |
-| **Step 7** | 8:30 – 10:00| Full-Stack / Fallback Tour| Show Docker Compose stack or sample predictions with TreeSHAP |
+Results to show alongside the demo are in `docs/RESULTS_SUMMARY.md`.
 
 ---
 
-## 2. Step-by-Step Execution Script
+## 0. Before you start
 
-### Step 1: Open Repository & Architecture (1 Minute)
-1. Open the project root folder `c:\Users\ayush\OneDrive\Desktop\Urop Project` in VS Code.
-2. Open [`docs/architecture.md`](file:///c:/Users/ayush/OneDrive/Desktop/Urop%20Project/docs/architecture.md).
-3. **Say to Sir:**
-   > "Sir, here is our project architecture. As agreed in Group 1, I am responsible for Module 1: The Machine Learning Detection Engine and complete training/testing pipeline. We implemented a Two-Stage Cascade: Stage 1 is an Isolation Forest anomaly pre-filter, Stage 2 is an XGBoost multi-class classifier, and our OpenMax Conformal Gate handles zero-day escalation. All services communicate over Kafka topics."
+- **Copy the repo outside OneDrive.** Docker Desktop cannot reliably build from a
+  OneDrive-synced folder. The build fails with `ERROR: invalid file request Dockerfile`
+  (or the same error on another file). Copy the project to a plain folder (for example
+  `C:\nids_demo`) and run every command below from there. See README.md, "What
+  integration found", item 3.
+- **Ports 8000 and 5173 must be free.** The dashboard API uses 8000 and the dashboard
+  uses 5173.
+- **Old stacks can come back.** A stack from an earlier run (for example an older copy of
+  the repo) can start again with Docker Desktop and hold those ports. Check with
+  `docker ps` and stop it with `docker compose down` in the folder it was started from.
+- **Memory.** The full stack is heavy for an 8 GB machine. Docker Desktop's backend has
+  crashed when free memory dropped under 1 GB. Close other programs before the demo.
 
----
+## 1. Default demo stack
 
-### Step 2: Show the Dataset & Label Distribution (1 Minute)
-In PowerShell terminal:
 ```powershell
-python -c "import pandas as pd; df = pd.read_csv('ml/tests/fixtures/synthetic_cicids_sample.csv'); print('Dimensions:', df.shape); print('\nClass Distribution:\n', df[' Label'].value_counts())"
+docker compose up -d --build
 ```
-**Expected Output:**
-```
-Dimensions: (1224, 38)
 
-Class Distribution:
- BENIGN                      800
- DoS Hulk                    200
- PortScan                    100
- FTP-Patator                  60
- Bot                          30
- Web Attack - Brute Force     20
- Infiltration                 10
- Heartbleed                    4
-```
-**Say to Sir:**
-> "Here is our dataset: 1,224 rows and 38 columns, mapping onto 35 canonical numerical features. It reflects real-world network traffic with severe class imbalance: BENIGN traffic makes up 65.4%, while rare attacks like Infiltration represent under 1%."
+What it runs (six containers: kafka, ingestion, ml, tier2-reasoner, dashboard-api,
+dashboard-frontend):
 
----
+- **ingestion** replays the bundled demo pcap (`ingestion/tests/fixtures/sample_tcp.pcap`)
+  on a loop.
+- **ml** serves a demo model trained at image build time on the **synthetic** fixture
+  (`ml/tests/fixtures/synthetic_cicids_sample.csv`). It uses the deployment
+  configuration: hybrid Stage 1, kNN escalation gate, adaptive escalation threshold
+  (10% budget), and joint calibration of both stages (5% end-to-end miss budget).
+  The model is a demo. It says nothing about detection quality on real traffic.
+- **tier2-reasoner** uses the deterministic stub LLM unless `TIER2_LLM` is set or a
+  `GEMINI_API_KEY` / `ANTHROPIC_API_KEY` is available (for example in a gitignored `.env`
+  file at the repo root).
 
-### Step 3: Show the Training Code & Saved Model Artifacts (1.5 Minutes)
-1. Point to [`ml/src/ids_ml/train.py`](file:///c:/Users/ayush/OneDrive/Desktop/Urop%20Project/ml/src/ids_ml/train.py). Show the chronological time-based split at line 97:
-   ```python
-   train, val, test = time_based_split(df, train_frac=args.train_frac, val_frac=args.val_frac)
-   ```
-2. In PowerShell terminal, show the saved artifacts:
-   ```powershell
-   Get-ChildItem models | Select-Object Name, Length, LastWriteTime
-   ```
-**Expected Output:**
-```
-Name                   Length LastWriteTime
-----                   ------ -------------
-escalation_gate.joblib     73 10/15/2026 1:24 PM
-escalation_kind.txt         6 10/15/2026 1:24 PM
-gate_type.txt               7 10/15/2026 1:24 PM
-openset_gate.joblib      1960 10/15/2026 1:24 PM
-stage1_iforest.joblib 2151079 10/15/2026 1:24 PM
-stage2_xgboost.joblib 1730785 10/15/2026 1:24 PM
-```
-**Say to Sir:**
-> "Here are our pre-trained, serialized model artifacts in the `models/` folder: our fitted Isolation Forest pre-filter (2.15 MB), our 300-tree XGBoost classifier (1.73 MB), our OpenMax centroids, and our calibrated conformal threshold ($\hat{q} = 0.1357$)."
+Open the dashboard:
 
----
+| | |
+|---|---|
+| Dashboard | http://localhost:5173 |
+| API | http://localhost:8000 (docs at `/docs`) |
+| Login | `analyst` / `changeme123` |
 
-### Step 4: Run Independent Testing & Benchmark Live (2 Minutes)
-In PowerShell terminal:
+Check the pipeline:
+
 ```powershell
-$env:PYTHONPATH="ml/src"
-python ml/scripts/evaluate_and_compare.py
+python integration/test_e2e.py
 ```
-*Approximate Runtime:* **~10–15 seconds.**
-**Expected Terminal Output:**
-```
-Loading dataset from: ml/tests/fixtures/synthetic_cicids_sample.csv
-Split sizes -> Train: 856, Val: 183, Test: 185
-Loading existing models from models/
-Training Alternative: Random Forest Classifier...
-Training Alternative: Logistic Regression...
-Training Alternative: Decision Tree (CART)...
-Evaluating model: Selected: Two-Stage Cascade (IF+XGB)
-Evaluating model: Alternative 1: Standalone XGBoost
-Evaluating model: Alternative 2: Random Forest
-Evaluating model: Alternative 3: Logistic Regression
-Evaluating model: Alternative 4: Decision Tree
-Saved model comparison to: results/model_comparison.csv
-Saved detailed metrics to: results/metrics.json
-Saved classification report to: results/classification_report.txt
-Saved confusion matrix image to: results/confusion_matrix.png
-Saved sample predictions to: results/sample_predictions.csv
-```
-**Say to Sir:**
-> "Notice, Sir, that the testing program executed completely independently. It loaded the saved models, scored the 185 held-out test flows, evaluated all 4 candidate alternative models under identical conditions, and updated our verified results folder."
 
----
+It passes when an alert from the demo pcap's flows reaches the dashboard API with a SHAP
+explanation and can be fetched by its id.
 
-### Step 5: Display Evaluation Report & Confusion Matrix (1.5 Minutes)
-1. Display the classification report in PowerShell:
-   ```powershell
-   Get-Content results/classification_report.txt
-   ```
-2. Open the generated confusion matrix image:
-   ```powershell
-   Start-Process results/confusion_matrix.png
-   ```
-**Say to Sir:**
-> "Here is our actual test performance: 98.38% overall accuracy, 99.64% Macro Precision, 91.35% Macro Recall, and 94.26% Macro F1. On the confusion matrix, you can see that all 116 benign flows and all 36 DoS/DDoS flows were classified with 100% precision. Only 2 stealthy PortScan flows and 1 Infiltration flow were dropped by Stage 1, illustrating the honest engineering trade-off of pre-filtering."
+Stop the stack with `docker compose down` (add `-v` to also drop the Kafka and alert
+history volumes).
 
----
+## 2. Real-data mode with a local LLM
 
-### Step 6: Show Sample Predictions with TreeSHAP Explanations (1.5 Minutes)
-In PowerShell terminal:
+This runs the configuration the real-traffic experiments support.
+
+Prerequisites:
+
+- The cleaned, combined training CSV `site_train_combined.csv` in `C:/nids_data`, or in
+  the folder named by the `NIDS_DATA_DIR` environment variable. The datasets are not in
+  the repository. Build the file with the scripts in `ml/scripts/` (see
+  `docs/real_data_findings.md`).
+- Ollama running on the host, with the model pulled:
+
 ```powershell
-Import-Csv results/sample_predictions.csv | Select-Object -First 6 Sample_ID, True_Label, Predicted_Label, Stage1_Anomaly_Score, Stage1_Flagged, Confidence, Unknown_Mass, Escalated | Format-Table -AutoSize
+ollama pull llama3.2:1b
 ```
-**Say to Sir:**
-> "Here are actual test flow predictions from `results/sample_predictions.csv`. Notice:
-> - Normal benign flows (Sample 0, 1, 2) have anomaly scores around 0.40 and `Stage1_Flagged = False`. Stage 2 was not even called, saving CPU cycles.
-> - Known attacks (Sample 3, 4) have anomaly scores > 0.45, `Stage1_Flagged = True`, and confident Stage 2 predictions with low unknown mass.
-> - In Sample 10, the model encountered an ambiguous Brute Force flow. The OpenMax head calculated an `Unknown_Mass` of 0.6965, exceeding our conformal threshold of 0.1357, so the flow was flagged with `Escalated = True` for Tier-2 expert review. Each alert also carries exact TreeSHAP feature attributions."
 
----
+Run:
 
-### Step 7: Defend Model Choice Over Alternatives (1.5 Minutes)
-In PowerShell terminal:
 ```powershell
-Import-Csv results/model_comparison.csv | Select-Object Model, Accuracy, "Macro F1", "Weighted F1", "Latency (Median ms)", "Throughput (flows/s)" | Format-Table -AutoSize
+docker compose -f docker-compose.yml -f docker-compose.realdata.yml up -d --build
+python integration/test_tier2_live.py
 ```
-**Say to Sir:**
-> "Here is our comparative defense against alternatives:
-> - Standalone XGBoost and Decision Trees scored 100% on this closed-set test, but they are closed-set: when novel zero-day attacks hit the network, they blindly misclassify without escalation.
-> - Random Forest had an unacceptable single-flow latency of 28.10 ms—roughly 1.7 times slower than our cascade (and 28 to 60 ms across runs).
-> - Logistic Regression is fast but suffered an 85.59% Macro F1 due to non-linear network patterns.
-> Our Two-Stage Cascade is the optimal real-world compromise: 98.38% accuracy, about 16 ms latency, native TreeSHAP explainability, and mathematically bounded zero-day escalation."
 
----
+- **ml** trains the deployment configuration on the real data on first start. In the
+  recorded run, training took 16 minutes in the container. The model is cached in the
+  `ml_site_models` volume, so restarts do not retrain. Set `ML_RETRAIN=1` to force it.
+- `ML_GATE=fused` swaps in the fused gate (better on variants of known families, worse on
+  new families). The default is `knn`.
+- **tier2-reasoner** uses Llama 3.2 1B through Ollama on the host, with behaviour-keyed
+  retrieval for escalated alerts.
+- `test_tier2_live.py` passes only if real-LLM explanations of escalated alerts reach the
+  dashboard API. It waits up to 900 s by default.
 
-## 3. Fallback Demonstration Plan (In Case of Any Glitch)
+What to expect: in the recorded run every replayed demo flow was escalated (6 of 6). The
+demo pcap's synthetic traffic is unlike the real training traffic. On a real network the
+escalation threshold must be calibrated on that network's own benign traffic.
 
-If terminal execution is slow or blocked during the review:
-1. **Fallback 1 (Pre-Generated Verified Results):** Open [`results/model_comparison.csv`](file:///c:/Users/ayush/OneDrive/Desktop/Urop%20Project/results/model_comparison.csv) and [`results/confusion_matrix.png`](file:///c:/Users/ayush/OneDrive/Desktop/Urop%20Project/results/confusion_matrix.png) directly in VS Code or Windows Image Viewer. All files were generated and timestamped today.
-2. **Fallback 2 (Unit Test Verification):** Run the pytest suite to prove code integrity:
-   ```powershell
-   python -m pytest ml/tests -v
-   ```
-   *(All 115 tests pass in ~40 seconds).*
-3. **Fallback 3 (Docker Compose Stack Verification):** If Sir wants to see the running microservices:
-   ```powershell
-   docker compose ps
-   ```
-   All containers (`kafka`, `ingestion`, `ml`, `tier2-reasoner`, `dashboard-api`, `dashboard-frontend`) will show status `Up`.
+## 3. Live-capture override
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.live.yml up -d --build
+python integration/test_live_capture.py
+```
+
+- ingestion sniffs its container's `eth0` instead of replaying the pcap.
+- A `traffic-gen` container (`integration/live_traffic_gen.py`) generates TCP traffic
+  against the project's own dashboard-api container.
+- The test passes when alerts appear whose endpoints are not in the demo pcap.
+
+The override can be combined with the real-data override. Details and results:
+`docs/live_capture_test.md`.
+
+## 4. Verification scripts
+
+| Script | Stack | Passes when |
+|---|---|---|
+| `integration/test_e2e.py` | default | a demo-pcap alert with a SHAP explanation reaches the API |
+| `integration/test_live_capture.py` | live override | alerts from live-sniffed flows reach the API |
+| `integration/test_tier2_live.py` | real-data override (or any real LLM) | real-LLM explanations of escalated alerts reach the API |
+
+All three use `http://localhost:8000` and `analyst` / `changeme123` by default.
+
+## 5. Suggested demo order
+
+1. Show the architecture (`docs/architecture.md`) and the repository layout
+   (`docs/repository_guide.md`).
+2. Start the default stack and open the dashboard. Show the live feed, the Triage view,
+   an escalated alert, its SHAP panel and its Tier 2 section.
+3. Run `python integration/test_e2e.py`.
+4. Show the results in `docs/RESULTS_SUMMARY.md`. Say that the demo model is trained on
+   synthetic data and that the real-data results come from the experiments.
+5. If time and memory allow, show real-data mode and `test_tier2_live.py`.
+
+## 6. Fallback
+
+If Docker will not start or build:
+
+- Show `docs/RESULTS_SUMMARY.md` and the result files in `results/paper/`.
+- Show the recorded live run: `results/paper/deployment/tier2_live_run.log`.
+- Run a module's unit tests, for example:
+
+```powershell
+python -m pytest ml/tests -q
+```

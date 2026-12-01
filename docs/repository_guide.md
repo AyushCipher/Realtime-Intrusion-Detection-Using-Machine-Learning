@@ -1,150 +1,209 @@
-# Repository Guide: Complete Architecture and Code Walkthrough
+# Repository guide
 
-This document provides a complete file-by-file map of the repository, explaining how every component functions, how modules interact over Apache Kafka, and how to navigate the codebase during faculty review.
+A map of the repository: what each folder and file is for, and how the services talk to
+each other. For results see `docs/RESULTS_SUMMARY.md`; for running it see
+`docs/demo_runbook.md`.
 
 ---
 
-## 1. High-Level Repository Structure
+## 1. Layout
 
 ```
 Urop Project/
-├── docker-compose.yml          # Container orchestration: Kafka, Ingestion, ML, Tier2, Dashboard-API, Frontend
-├── SCHEMA.md                   # Reconciled, verified JSON schemas for Kafka topics
-├── Start.txt                   # Execution quick-start notes and research development checklist
+├── docker-compose.yml           # Default stack: kafka, ingestion, ml, tier2-reasoner, dashboard-api, dashboard-frontend
+├── docker-compose.live.yml      # Override: live packet capture + traffic-gen container
+├── docker-compose.realdata.yml  # Override: ml trains on real data; tier2 uses Ollama (Llama 3.2 1B)
+├── SCHEMA.md                    # Verified JSON schemas of the Kafka topics
+├── README.md                    # Overview, how to run, what integration found, known limitations
+├── .github/workflows/tests.yml  # Runs each module's pytest suite
 │
-├── ingestion/                  # MODULE: Packet Capture & Flow Feature Extraction
-│   ├── src/ids_ingestion/      # Live packet sniffer, pcap replayer, flow aggregator
-│   └── tests/                  # Unit and fixture tests for packet extraction
+├── ingestion/                   # Packet capture and flow feature extraction
+│   ├── src/ids_ingestion/       # capture.py (live sniffing), replay.py (pcap), flow.py, features.py, producer.py, pipeline.py
+│   ├── scripts/benchmark_extraction.py
+│   └── tests/                   # Unit tests; fixtures/sample_tcp.pcap is the demo pcap
 │
-├── ml/                         # MODULE 1 (AYUSH'S CORE): Two-Stage Detector & ML Pipeline
-│   ├── src/ids_ml/             # Production ML detection package
-│   │   ├── features.py         # Canonical 35-feature schema definitions
-│   │   ├── data.py             # CICIDS2017 & CSE-CIC-IDS2018 CSV parsers & normalizers
-│   │   ├── split.py            # Chronological time-based splits & LOFO zero-day generators
-│   │   ├── stage1_iforest.py   # Stage 1: Isolation Forest unsupervised anomaly pre-filter
-│   │   ├── stage2_xgboost.py   # Stage 2: XGBoost multi-class attack classifier
-│   │   ├── openset_head.py     # OpenMax Weibull-tail open-set recalibration head
-│   │   ├── softmax_gate.py     # Softmax baseline uncertainty gate (1 - max confidence)
-│   │   ├── conformal_gate.py   # Static split-conformal threshold calibration
-│   │   ├── adaptive_conformal_gate.py # Online-adaptive conformal inference (Gibbs & Candès ACI)
-│   │   ├── pipeline.py         # End-to-end TwoStageDetector cascade & severity logic
-│   │   ├── explainability.py   # Native TreeSHAP per-flow feature attribution
-│   │   ├── sequence_model.py   # Temporal campaign windowing per source IP
-│   │   ├── flow_consumer.py    # Kafka consumer reading 'network.flow.features'
-│   │   ├── alert_producer.py   # Kafka producer emitting 'network.ids.alerts'
-│   │   ├── scoring_service.py  # Live stream event processing worker
-│   │   ├── train.py            # CLI entry point for model training & gate calibration
-│   │   └── serve.py            # CLI entry point for live Kafka/stub scoring service
-│   ├── scripts/
-│   │   ├── evaluate_and_compare.py     # Benchmarks selected model against 4 alternatives
-│   │   ├── build_cicids2018_subsample.py # Subsampling tool for 7.5M raw 2018 records
-│   │   └── run_real_data_experiments.py # Runs H1 & H2 hypothesis tests on real dataset
-│   └── tests/                  # 115 passing pytest unit and integration tests
-│       └── fixtures/           # synthetic_cicids_sample.csv (1,224 rows, 38 raw columns)
+├── ml/                          # Tier 1 detection (see section 3)
+│   ├── Dockerfile               # Trains the demo model at build time on the synthetic fixture
+│   ├── docker-entrypoint.sh     # Serves it, or trains a site model on mounted real data (ML_TRAIN_DATA)
+│   ├── src/ids_ml/              # The detection package
+│   ├── scripts/                 # Experiment, evaluation and data-preparation scripts (section 4)
+│   └── tests/                   # Unit tests; fixtures/synthetic_cicids_sample.csv
 │
-├── tier2_reasoner/             # MODULE: LLM Triage & MITRE ATT&CK Knowledge Base
-│   ├── src/ids_tier2/          # RAG retriever (TF-IDF cosine similarity) & LLM reasoner
-│   └── scripts/run_h3_ablation.py # Live RAG vs ungrounded McNemar significance ablation
+├── tier2_reasoner/              # Tier 2: LLM explanations of escalated alerts (section 5)
+│   ├── docker-entrypoint.sh     # Picks the LLM client (TIER2_LLM) and retrieval mode
+│   ├── src/ids_tier2/
+│   ├── scripts/                 # H3 experiments and offline retrieval evaluation
+│   └── tests/
 │
-├── dashboard-api/              # MODULE: FastAPI Backend & SQLite Alert Store
-│   ├── src/ids_dashboard/      # REST API, WebSockets broadcaster, alert triage store
-│   └── frontend/               # React / Vite / TypeScript analyst dashboard
+├── dashboard-api/               # FastAPI backend, SQLite alert store, WebSocket feed
+│   ├── src/ids_dashboard/
+│   ├── frontend/                # React / Vite / TypeScript dashboard
+│   └── tests/
 │
-├── integration/
-│   └── test_e2e.py             # End-to-end integration test (pcap -> Kafka -> ML -> API)
-├── models/                     # Saved model artifacts (.joblib, config files)
-├── results/                    # Measured experimental results (CSV, JSON, PNG, TXT)
-└── docs/                       # Comprehensive presentation, viva, and technical documentation
+├── integration/                 # Cross-module checks run against a running stack
+│   ├── test_e2e.py              # Demo pcap -> ingestion -> Kafka -> ml -> dashboard-api
+│   ├── test_live_capture.py     # Live-sniffed flows reach the dashboard (live override)
+│   ├── test_tier2_live.py       # Real-LLM explanations reach the dashboard (real-data override)
+│   ├── live_traffic_gen.py      # Generates TCP traffic against our own dashboard-api
+│   ├── test_feature_parity.py   # Ingestion's live features cover the ML feature vector
+│   └── suricata_compare.py      # Small case study: our cascade vs Suricata on one pcap
+│
+├── results/
+│   ├── paper/                   # Real-data results, one folder per experiment (section 6)
+│   └── metrics.json, model_comparison.csv, ...   # Older synthetic-fixture benchmark
+│
+├── paper/                       # Paper draft (paper.html, paper.pdf)
+└── docs/                        # Documentation (section 7)
 ```
+
+Locally, `models/` may also hold model files from an older training run. It is not part
+of the deployed stack: the ml container trains its own model.
 
 ---
 
-## 2. Component Interactions & Communication
+## 2. How the services communicate
 
-The system follows an asynchronous, event-driven microservices architecture communicating via **Apache Kafka (KRaft mode)**:
+Services talk only through Kafka (KRaft mode, one broker). No module imports another's
+code.
 
 ```
-[ Ingestion Service ]
-       │  Publishes extracted flow features
-       ▼
-  Topic: 'network.flow.features'
-       │
-       ▼
-[ ML Detection Service (ids_ml) ]
-  ├── Step 1: Pre-filter with Stage 1 Isolation Forest
-  ├── Step 2: (If anomalous) Classify attack with Stage 2 XGBoost
-  ├── Step 3: Compute OpenMax unknown mass & conformal escalation check
-  └── Step 4: Compute TreeSHAP top-3 feature explanations
-       │
-       │  Publishes scored alerts
-       ▼
-  Topic: 'network.ids.alerts'
-       │
-       ├──────────────────────────────────────────┐
-       ▼                                          ▼
-[ Dashboard API (FastAPI) ]            [ Tier 2 Reasoner ]
-  - Stores in SQLite alert DB            - Filters for `escalated == true`
-  - Broadcasts via WebSocket             - RAG query over MITRE ATT&CK
-  - Serves REST triage API               - Prompts LLM for reasoning
-       │                                          │
-       │                                          │ Publishes explanation
-       ▼                                          ▼
-[ React Frontend UI ]                  Topic: 'network.ids.explanations'
-  (Triage, Feed, SHAP, Tier 2)                     │
-       ▲                                          │
-       └──────────────────────────────────────────┘
+ingestion  --network.flow.features-->  ml
+ml         --network.ids.alerts------>  dashboard-api, tier2-reasoner
+tier2      --network.ids.explanations->  dashboard-api
+dashboard-api  --REST + WebSocket-->  dashboard-frontend (browser)
 ```
+
+Inside `ml`, for each flow:
+
+1. Stage 1 (hybrid pre-filter) scores the flow. Unflagged flows are treated as benign.
+2. Stage 2 (XGBoost) classifies flagged flows.
+3. The escalation gate (kNN by default) decides whether the alert goes to an analyst
+   (`escalated: true`). The threshold adapts to keep the escalation budget.
+4. TreeSHAP attributions are attached to the alert.
+
+Both stages are calibrated together so the end-to-end miss rate on known families is held
+at the chosen budget (`--joint-miss-budget`).
+
+`tier2-reasoner` reads only escalated alerts, retrieves candidate ATT&CK techniques
+(keyed on the flow's behaviour for escalated alerts), asks an LLM for an explanation and
+publishes it. It never changes a detection decision.
 
 ---
 
-## 3. File-by-File Technical Guide (`ml/src/ids_ml`)
+## 3. `ml/src/ids_ml`
 
-### 3.1 Data Loading & Schema Normalization
-- **File:** `features.py`
-  - **Purpose:** Defines `CANONICAL_FEATURE_COLUMNS` (35 features). Guarantees that whether features originate from raw CSV files or live streaming JSON packets, the numpy input array has identical ordering and shape `(N, 35)`.
-- **File:** `data.py`
-  - **Purpose:** Loads CICIDS2017/2018 CSV files.
-  - **Key Functions:**
-    - `load_and_map(paths)`: Strips inconsistent leading/trailing whitespace from CSV headers, converts microsecond fields (`_us`) to seconds, maps raw names to canonical names via `CICIDS_COLUMN_MAP`.
-    - `attack_category(raw_label)`: Maps specific attack tool signatures (e.g., `DoS Hulk`, `FTP-Patator`, `Bot`) into unified families (`DoS/DDoS`, `Brute Force`, `Botnet`).
+**Data and features**
+- `features.py`: the 35 canonical features, in a fixed order, shared by training and serving.
+- `data.py`: loads CICIDS2017 / CSE-CIC-IDS2018 CSVs and maps labels to families.
+- `split.py`: time-based splits.
+- `context_features.py`: causal per-host context features. Evaluated, not shipped.
+- `manifest.py`: run manifests (git commit, input hashes, seeds) for each result file.
 
-### 3.2 Splitting & Leakage Prevention
-- **File:** `split.py`
-  - **Purpose:** Implements rigorous data partitioning to prevent temporal and cross-record data leakage.
-  - **Key Functions:**
-    - `time_based_split(df, train_frac=0.7, val_frac=0.15)`: Sorts chronologically by timestamp. Train occupies the first 70%, validation the next 15%, and test the final 15%. **No future packets leak into training.**
-    - `leave_one_family_out(df, holdout_family)`: Withholds an entire attack category completely from training to simulate zero-day attacks.
-    - `random_split(df)`: Implemented strictly as an experimental control to quantify leakage inflation against time-based splits.
+**Stage 1**
+- `stage1_hybrid.py`: `HybridPreFilter`, the deployed Stage 1. A supervised score and a
+  nearest-benign distance, each turned into a percentile and fused (max by default).
+- `stage1_iforest.py`: the original Isolation Forest pre-filter. Kept for comparison.
+- `conformal_stage1.py`: conformal recall control for Stage 1, including per-family
+  thresholds with a benign-cost cap.
+- `adaptive_stage1.py`: `AdaptiveStage1Threshold`, online (ACI) miss-rate control from
+  confirmed attack labels, with delayed feedback.
 
-### 3.3 Two-Stage Detection Engine
-- **File:** `stage1_iforest.py`
-  - **Class:** `AnomalyPreFilter`
-  - **Algorithm:** Scikit-Learn `IsolationForest` wrapped with `StandardScaler`.
-  - **Logic:** Unsupervised anomaly detection. Normalizes features, computes path length scores, and returns an intuitive inverted score where higher = more anomalous (`-model.score_samples()`). Flags flows exceeding `flag_threshold` or default contamination boundary.
-- **File:** `stage2_xgboost.py`
-  - **Class:** `AttackClassifier`
-  - **Algorithm:** XGBoost (`xgb.XGBClassifier`) with multi-class log-loss objective.
-  - **Logic:** Fitted on labeled training flows using 300 gradient-boosted trees (max depth 6, learning rate 0.1). Returns predicted attack labels (`predict`) and class probability distributions (`predict_proba`).
+**Stage 2 and escalation gates**
+- `stage2_xgboost.py`: XGBoost multi-class classifier.
+- `ood_gates.py`: unknown-attack gates: `KNNGate` (deployed), `MahalanobisGate`,
+  `EnergyGate`, `MaxLogitGate`, `FusedGate` (kNN + softmax), `EFCGate`.
+- `openset_head.py`: OpenMax. Evaluated; not better than softmax.
+- `softmax_gate.py`: softmax-confidence baseline gate.
+- `efc.py`: Energy-based Flow Classifier, reimplemented for comparison.
+- `conformal_gate.py`: static split-conformal escalation threshold.
+- `adaptive_conformal_gate.py`: adaptive (ACI) escalation threshold.
+- `drift_recalibration.py`: `DetectThenRecalibrate`, the KS detect-then-recalibrate baseline.
 
-### 3.4 Open-Set Recognition & Conformal Calibration
-- **File:** `openset_head.py`
-  - **Class:** `OpenMaxHead`
-  - **Logic:** Extracts XGBoost unnormalized margin vectors (`output_margin=True`). Computes mean activation vectors (MAV) for each known class. Fits Weibull distributions on Euclidean distance tails of correctly classified training instances. During inference, scales margin vectors down and reallocates the reduced mass to an explicit $(K+1)$-th class: `unknown_mass`.
-- **File:** `conformal_gate.py`
-  - **Class:** `ConformalGate`
-  - **Logic:** Computes a distribution-free threshold $\hat{q}$ on validation split unknown mass scores at quantile level $\lceil (n+1)(1 - \text{budget}) \rceil / n$. Guaranteed finite-sample bound on known-traffic escalation rate.
-- **File:** `adaptive_conformal_gate.py`
-  - **Class:** `AdaptiveConformalGate`
-  - **Logic:** Implements Adaptive Conformal Inference (Gibbs & Candès). Dynamically adjusts significance level $\alpha_{t+1} = \alpha_t + \gamma (\text{budget} - \text{escalated}_t)$ using a sliding window to track target escalation budget under concept drift.
+**Whole cascade**
+- `cascade_crc.py`: end-to-end miss-rate control for both stages together (conformal risk
+  control): `JointCRC`, `CostAwareJointCRC`, and the separate and Bonferroni baselines.
+- `pipeline.py`: `TwoStageDetector`, chains the stages and builds alerts.
+- `explainability.py`: TreeSHAP attributions per alert.
+- `sequence_model.py`: optional per-source-IP sequence model.
+- `evaluation.py`: metrics, leakage comparison, drift checks.
 
-### 3.5 Pipeline, Serving, & Explainability
-- **File:** `pipeline.py`
-  - **Class:** `TwoStageDetector`
-  - **Logic:** Chains Stage 1 and Stage 2. If Stage 1 does not flag a flow, it is instantly classified as `BENIGN` (Stage 2 is bypassed). If Stage 1 flags, Stage 2 predicts attack family, and the gate decides whether to mark `escalated: true`.
-- **File:** `explainability.py`
-  - **Class:** `ShapExplainer`
-  - **Logic:** Computes exact TreeSHAP contributions natively using XGBoost's `pred_contribs=True` booster API. Sorts features by absolute Shapley magnitude and attaches the top-$k$ contributors to the alert.
-- **File:** `train.py`
-  - **Purpose:** CLI for end-to-end training, split-leakage checking, robustness probing, and saving model joblib files.
-- **File:** `serve.py`
-  - **Purpose:** CLI for launching the live scoring service from Kafka or using in-memory stubs.
+**Serving**
+- `train.py`: training CLI (`--stage1-kind hybrid`, `--gate knn`, `--adaptive-escalation`,
+  `--joint-miss-budget`, `--split random`, ...).
+- `serve.py`, `scoring_service.py`, `flow_consumer.py`, `alert_producer.py`, `schema.py`:
+  the live Kafka scoring service.
+
+---
+
+## 4. `ml/scripts`
+
+| Group | Scripts |
+|---|---|
+| Data preparation | `build_cicids2018_subsample.py`, `dataset_audit.py`, `lycos_prepare.py`, `unsw_prepare.py` |
+| Stage 1 | `stage1_separability.py`, `stage1_selection.py`, `stage1_hybrid_eval.py`, `stage1_stream_hybrid.py`, `stage1_recall_guarantee.py`, `stage1_threshold_sweep.py`, `stage1_context_eval.py`, `stage1_multinetwork.py` |
+| Gates and open set | `run_cascade_openset.py`, `run_vaemax_protocol.py`, `run_closr_protocol.py`, `eval_fused_gate.py` |
+| Main suite, drift, delay | `run_paper_experiments.py`, `run_real_data_experiments.py`, `run_cross_dataset.py` |
+| Cascade calibration | `run_cascade_crc.py` |
+| Robustness | `run_adversarial_calibration.py` |
+| Deployed system | `eval_deployed_model.py`, `edge_benchmark.py` |
+| Tier 2 data | `export_escalated_alerts.py` |
+| Figures | `make_figures.py` |
+| Older synthetic benchmark | `evaluate_and_compare.py` |
+
+---
+
+## 5. `tier2_reasoner/src/ids_tier2`
+
+- `knowledge_base.py`: a small curated MITRE ATT&CK knowledge base, with a behaviour
+  signature per technique.
+- `retrieval.py`: TF-IDF retrieval, by predicted class or by behaviour
+  (`retrieve_by_behaviour`).
+- `behaviour.py`: turns an alert's top SHAP features into behaviour phrases ("very short
+  connection", "reset flag"), for retrieval when the predicted class is wrong.
+- `llm_client.py`: `StubLLMClient` (default, no key), `GeminiLLMClient`,
+  `AnthropicLLMClient`, `OllamaLLMClient` (local open-weights model).
+- `retry.py`: retry and rate-limit pacing for LLM calls.
+- `reasoner.py`, `service.py`, `serve.py`, `alert_consumer.py`, `explanation_producer.py`,
+  `schema.py`: the Tier 2 service.
+
+Scripts: `run_h3_ablation.py` (original pilot), `run_h3_v2.py` (larger synthetic test),
+`run_h3_real.py` (real escalated alerts), `eval_retrieval_real.py` (retrieval only, no LLM).
+
+---
+
+## 6. `results/paper`
+
+Each folder holds the CSV/JSON output of one experiment, mostly with a `manifest_*.json`.
+
+| Folder | Contents |
+|---|---|
+| `cicids2018/` | Uncleaned CSE-CIC-IDS2018: audit and the original suite |
+| `cicids2018_dedup*/` | Cleaned CSE-CIC-IDS2018: Stage 1 selection and stream tests, gates, H2, adversarial calibration |
+| `cicids2018_dedup_delay/` | Delayed labels (Part A) |
+| `cicids2018_dedup_h1raw/` | Leave-one-attack-type-out gate comparison |
+| `cascade_crc/` | End-to-end cascade calibration (Part B) |
+| `fused_gate/` | Fused-gate test |
+| `deployment/` | Deployed model evaluation and the live Tier 2 run log |
+| `edge/` | 1 CPU / 1 GB container benchmark |
+| `tier2/` | Real-alert retrieval and LLM results |
+| `lycos2017*/`, `lycos_max3/` | LYCOS-IDS2017 (CLOSR protocol, Stage 1, cascade) |
+| `unsw*/`, `smoke_unsw/` | UNSW-NB15 |
+| `cse_max3/`, `multinetwork/` | Stage 1 variants and cross-network transfer |
+| `figures/` | Paper figures |
+| `suricata_case_study.json` | Suricata comparison |
+
+---
+
+## 7. `docs`
+
+| File | Contents |
+|---|---|
+| `RESULTS_SUMMARY.md` | Report-ready summary of every key result, with sources |
+| `real_data_findings.md` | Full real-data findings, protocols and caveats |
+| `experimental_results.md` | Current results, plus the superseded earlier numbers |
+| `VIVA_PAPERS.md` | Guide to the research papers behind the project |
+| `demo_runbook.md` | How to run and check the stack |
+| `live_capture_test.md` | Live-capture and live Tier 2 runs |
+| `architecture.md`, `project_overview.md`, `dataset_and_features.md`, `model_selection.md`, `training_testing_evaluation.md` | Background documents |
+| `viva_questions.md`, `meeting_presentation.md` | Presentation material |
+| `repository_guide.md` | This file |

@@ -6,9 +6,15 @@ same near-simultaneous attack burst -- which share near-identical feature
 values -- land on both sides of the split, so the model effectively
 memorizes attack instances it will "predict" in the test set. That inflates
 scores in a way that does not hold up on genuinely future traffic.
-`random_split` exists only so `evaluation.leakage_comparison_report` can
-demonstrate the size of that inflation; it must not be used to select or
-report a deployed model's metrics.
+`random_split` has two uses. It lets `evaluation.leakage_comparison_report`
+show the size of that inflation. And `train.py --split random` uses it for a
+DEPLOYMENT model trained on several datasets recorded in different years, where
+a chronological split would put whole datasets in train or test. Run that only
+on cleaned data (exact duplicates and conflicting labels removed, which removes
+most same-burst copies), and read its test metrics as "known families,
+exchangeable with training", never as performance on future traffic: drift and
+unseen families are measured with the chronological and leave-one-family-out
+protocols instead.
 """
 
 from __future__ import annotations
@@ -53,8 +59,10 @@ def random_split(
     val_frac: float = 0.15,
     random_state: int = 0,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """A conventional shuffled split. Only for quantifying leakage inflation
-    (see module docstring) -- never for selecting or reporting a model."""
+    """A conventional shuffled split, for two purposes only: quantifying leakage
+    inflation, and training the multi-dataset deployment model on cleaned data
+    (see the module docstring for what its test metrics can and cannot claim).
+    Never for selecting a model or reporting drift or zero-day results."""
     if not (0 < train_frac < 1) or not (0 < val_frac < 1) or train_frac + val_frac >= 1:
         raise ValueError("train_frac and val_frac must be in (0, 1) and sum to < 1")
 

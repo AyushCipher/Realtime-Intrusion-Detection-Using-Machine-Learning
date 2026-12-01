@@ -31,7 +31,7 @@ at any useful miss budget (`stage1_separability.py`, `stage1_hybrid_eval.py`). T
 pre-filter drops almost all benign traffic" premise held only on the synthetic fixture.
 
 Leave-one-family-out selection (`stage1_selection.py`; no use of any test split),
-CSE-CIC-IDS2018 cleaned, 2 seeds. AUROC for an attack family the model never saw,
+CSE-CIC-IDS2018 cleaned, 2 seeds (a 5-seed rerun, `cicids2018_dedup_5s`, gives the same values to two decimals). AUROC for an attack family the model never saw,
 and for known families (random split):
 
 | Candidate | unseen family | known families |
@@ -221,25 +221,32 @@ Three protocols on real data:
   0.51, kNN 0.24, Mahalanobis 0.11; kNN has the best known-attack accuracy (0.89 vs 0.66).
 * **End to end through the deployed cascade** (`run_cascade_openset.py`, cleaned data,
   hybrid Stage 1 at a 5% miss budget, gate calibrated on the known flows Stage 1 flags,
-  5 families x 2 seeds). Every gate escalates 4.4-4.8% of known traffic, so the cost is
-  matched:
+  5 families x 5 seeds, escalation budget 10%;
+  `results/paper/cicids2018_dedup/cascade_openset.csv`). Every gate escalates 4.4-4.7% of
+  known traffic, so the cost is matched. (An earlier 2-seed run of the same script, which
+  this section first reported, gave kNN 0.64, OpenMax/energy/Mahalanobis 0.32, max-logit
+  0.30, softmax 0.19 and did not include EFC; the 5-seed run below replaces it.)
 
 | Gate | Unknown-family flows escalated | Benign flows raising any alert |
 |---|---|---|
-| kNN | **0.64** | 4.9% |
-| Mahalanobis | 0.32 | 3.8% |
-| OpenMax | 0.32 | 4.5% |
-| energy | 0.32 | 4.6% |
-| max-logit | 0.30 | 4.2% |
-| softmax | 0.19 | 4.0% |
+| kNN | **0.634** | 4.8% |
+| EFC | 0.623 | 4.0% |
+| OpenMax | 0.342 | 4.4% |
+| energy | 0.328 | 4.5% |
+| Mahalanobis | 0.322 | 3.9% |
+| max-logit | 0.322 | 4.2% |
+| softmax | 0.215 | 3.9% |
 
-  Stage 1 passes 71% of unknown-family flows on average (100% of Botnet and Brute Force,
-  77% of DoS/DDoS and Web Attack, 2% of Infiltration), which caps every gate. Per family,
-  kNN is best or tied on four of five held-out families; nothing catches Infiltration.
+  Stage 1 passes 72% of unknown-family flows on average (100% of Botnet and Brute Force,
+  81% of DoS/DDoS, 77% of Web Attack, 2% of Infiltration), which caps every gate. Per
+  family, kNN is best or within 0.01 of the best on all five held-out families; EFC ties it
+  on Botnet and Brute Force but trails on DoS/DDoS and Web Attack; nothing catches
+  Infiltration.
 
 Conclusion: the "OpenMax on tree margins" contribution is not supported as a clear win. It
 beats softmax in the cascade but ties energy and max-logit, and a kNN gate on the input
-features escalates twice as many unknown-family flows at the same cost. The deployed gate
+features escalates almost twice as many unknown-family flows as OpenMax at the same cost
+(0.634 vs 0.342). EFC comes close to kNN (0.623) but is weaker on the larger families. The deployed gate
 should be kNN: `train.py --gate knn` now fits, calibrates (on the validation flows Stage 1
 flags, as deployed) and saves it, and `serve.py` loads it. The previously documented headline (OpenMax 0.166 vs softmax
 0.094 recall) does not reproduce with the current code and data; another session re-ran
@@ -397,7 +404,7 @@ OpenMax vs softmax, clustered over the 9 withheld labels: AUROC 5-4, p = 0.73; r
 4-4, p = 0.95. No difference, again. The ranking is the reverse of section 4: when the
 unknown is a VARIANT of a known family, classifier-confidence gates (softmax, OpenMax)
 are best and kNN is weak (0.70); when the unknown is an entirely NEW family, kNN is best
-(0.64 vs 0.32 end to end). Which gate to deploy depends on the threat model.
+(0.634 vs 0.342 for OpenMax, end to end). Which gate to deploy depends on the threat model.
 Infiltration is undetectable by every gate (AUROC 0.47).
 
 ## 9. Tier 1 in a constrained container (edge proxy)
@@ -477,13 +484,21 @@ Per family, behaviour first/sent: Botnet 63/100, Brute Force 0/93, DoS/DDoS 48/7
 Infiltration 0/2, Web Attack 64/64. Class-keyed hits on Botnet (79) and Infiltration (84
 sent) are the zero-score artifact of section 7a, not matching. The 100-alert result holds.
 
-## 12. Not done
+## 12. LLM runs of behaviour-keyed retrieval, and what is not done
 
-* LLM runs of behaviour-keyed retrieval: Gemini and Gemma (Google's open-weights model,
-  via the same API) returned "503 high demand" for most of 24 Nov 2026; runs are
-  resumable. Local Llama 3.2 1B (Ollama) runs are queued behind the cascade experiment.
-* Full-size datasets (needs more than 8 GB RAM), CIC-IoT2023 (needs registration), campus
-  traffic capture (needs IT and ethics approval).
+* Gemini 3.1 Flash-Lite on the 100 real alerts: see section 16 (behaviour-keyed 34/97
+  correct, class-keyed 0/100, no retrieval 12/100).
+* Gemini 2.5 Flash hit the free daily quota after 14 of 300 calls; Gemma 4 (Google's
+  open-weights model on the same API) returned "503 high demand" all day. Neither was run.
+* Llama 3.2 1B (local, Ollama) on the 500 real alerts stopped after 224 alerts (672 calls,
+  none failed; `results/paper/tier2/h3_real_llama1b_partial_224.jsonl`). It was correct 0
+  times in every condition. With retrieval it almost never named a technique (1/224
+  class-keyed, 0/224 behaviour-keyed: it follows the instruction to leave the field empty
+  when unsure); without retrieval it always guessed, almost always the retired ID T1050
+  (212/224). A 1B model cannot do this task.
+* Not done: full-size datasets (needs more than 8 GB RAM), CIC-IoT2023 (needs
+  registration), campus traffic capture (needs IT and ethics approval), a stronger LLM
+  (paid hosted model or a 7-8B local model on a GPU).
 
 ## 13. End-to-end miss budget for the whole cascade (Part B)
 
@@ -588,8 +603,8 @@ thresholds (`results/paper/deployment/deployed_eval.json`; 52,987 flows, 25,922 
 | Miss rate by dataset | UNSW-NB15 0.5%, LYCOS-IDS2017 0.1%, CSE-CIC-IDS2018 9.9% (Infiltration) |
 
 These are KNOWN families (present in training). For families never seen in training the
-evidence is section 4: through the full cascade the kNN gate escalated 0.64 of
-withheld-family flows, the best of six gates.
+evidence is section 4: through the full cascade the kNN gate escalated 0.634 of
+withheld-family flows, the best of seven gates (EFC 0.623 close behind).
 
 Live run (`integration/test_tier2_live.py`, `results/paper/deployment/tier2_live_run.log`):
 the stack replayed the demo pcap; ml escalated alerts, tier2-reasoner explained them with
@@ -619,5 +634,5 @@ that network's own benign traffic (the adaptive threshold does this over time).
   be used for them; `--retrieval-mode auto` is now the service default.
 * Cost and reliability: hosted free tiers returned 503s, hit daily quotas after a few
   hundred calls, and took 1.5-20 s per call; a 1B local model is reliable and free but
-  weak. For real use, a stronger model (a paid hosted model, or a 7-8B local model on a
+  got 0 of 672 answers right on real alerts (section 12). For real use, a stronger model (a paid hosted model, or a 7-8B local model on a
   GPU) is needed, and explanations should be labelled as suggestions.
